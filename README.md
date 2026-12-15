@@ -161,16 +161,3 @@ Open: `http://localhost:5173`
 7. **Roadmap**: Real-time webhook ingestion, CRM/ESP integration, and historical weight calibration.
 
 ---
-
-## 8. Likely Judge Questions & Accurate Answers
-
-- **Q: Is your risk score a calibrated probability of abandonment?**
-  - *A*: No, and we explicitly label it a **0–100 Friction Risk Indicator**. It is a transparent weighted heuristic across 4 non-overlapping dimensions (outcome, payment gate, hesitation, cart value/escalation) designed for operational prioritization and full explainability.
-- **Q: How do you prevent inflated scores when a user clicks retry five times?**
-  - *A*: Our scoring engine uses mutually exclusive tier caps per dimension. Multiple payment failures map once to the `repeated_payment_failures_2plus` tier (+35 pts max) rather than multiplying points per retry.
-- **Q: Does this break if no LLM API key is configured?**
-  - *A*: No. Recovery drafts are generated deterministically from real session attributes (customer name, product, cart value, error code) and remain fully editable in the UI.
-- **Q: How do you handle noisy or unclear customer feedback?**
-  - *A*: Our TF-IDF + Logistic Regression classifier checks both minimum token length and probability margin (`>= 0.42` confidence and `>= 0.08` margin over runner-up), safely labelling uncertain inputs as `ambiguous_or_unknown`.
-- **Q: How can we be sure insights come from real backend processing and persist?**
-  - *A*: Every chart, timeline, finding, and recovery edit is served from SQLite via FastAPI endpoints (`GET /api/dashboard`, `POST /api/recovery/{id}`, etc.) and verified by automated pytest tests including simulated database engine restarts.
