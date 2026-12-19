@@ -249,6 +249,7 @@ def _evaluate_event_slice(
             "confidence_share_pct": round((h["signal_points"] / total_sig) * 100.0, 1),
             "signal_points": h["signal_points"],
             "evidence_summary": h["evidence_summary"],
+            "is_hypothesis": True,
         }
         for idx, h in enumerate(hypotheses_raw, start=1)
     ]
@@ -262,33 +263,55 @@ def _evaluate_event_slice(
     if purchased:
         outcome_pts = 0
         outcome_detail = "Purchase completed successfully."
+        outcome_uids = [e.event_uid for e in events_sorted if e.event_type == "purchase_complete"]
     elif checkout_attempts >= 1:
         outcome_pts = 30
         outcome_detail = "Reached checkout without completing purchase."
+        outcome_uids = [e.event_uid for e in checkout_events[-2:]]
     elif cart_value > 0 or "add_to_cart" in event_types:
         outcome_pts = 20
         outcome_detail = "Items added to cart without checkout completion."
+        outcome_uids = [e.event_uid for e in events_sorted if e.event_type == "add_to_cart"][-2:]
     else:
         outcome_pts = 5
         outcome_detail = "Browsing activity without cart or checkout commitment."
-    breakdown.append({"factor": "Outcome & Funnel Stage", "points": outcome_pts, "detail": outcome_detail})
+        outcome_uids = [events_sorted[-1].event_uid]
+    breakdown.append(
+        {
+            "factor": "Outcome & Funnel Stage",
+            "points": outcome_pts,
+            "detail": outcome_detail,
+            "evidence_uids": outcome_uids,
+        }
+    )
 
     if payment_failures >= 2:
         pay_pts, pay_detail = 35, f"{payment_failures} payment failures recorded (capped at repeated-failure tier)."
+        pay_uids = [e.event_uid for e in payment_failed_events]
     elif payment_failures == 1:
         pay_pts, pay_detail = 28, "1 payment failure recorded at checkout."
+        pay_uids = [e.event_uid for e in payment_failed_events]
     elif "payment_issue" in feedback_themes and not purchased:
         pay_pts, pay_detail = 15, "Feedback indicates payment friction."
+        pay_uids = []
     else:
-        pay_pts, pay_detail = 0, ""
+        pay_pts, pay_detail, pay_uids = 0, "", []
     if pay_pts > 0:
-        breakdown.append({"factor": "Payment Gate Friction", "points": pay_pts, "detail": pay_detail})
+        breakdown.append(
+            {
+                "factor": "Payment Gate Friction",
+                "points": pay_pts,
+                "detail": pay_detail,
+                "evidence_uids": pay_uids,
+            }
+        )
 
     if not purchased and has_delivery_signal:
         hes_pts = 20 if has_fee_shock else 18
         hes_detail = (
             f"Unexpected delivery fee (${shipping_fee:.2f}) or shipping uncertainty without conversion."
         )
+        hes_uids = [e.event_uid for e in (delivery_faq_events + shipping_events)[-3:]]
     elif not purchased and (has_rec_mismatch or has_product_signal):
         hes_pts = 17 if has_rec_mismatch else 16
         hes_detail = (
@@ -296,12 +319,21 @@ def _evaluate_event_slice(
             if has_rec_mismatch
             else "Product comparison or cart removal hesitation loop."
         )
+        hes_uids = [e.event_uid for e in (rec_events + compare_events + remove_events)[-3:]]
     elif not purchased and max_gap >= 90:
         hes_pts, hes_detail = 10, f"Extended pause between steps ({max_gap:.0f}s max gap)."
+        hes_uids = []
     else:
-        hes_pts, hes_detail = 0, ""
+        hes_pts, hes_detail, hes_uids = 0, "", []
     if hes_pts > 0:
-        breakdown.append({"factor": "Behavioural Hesitation", "points": hes_pts, "detail": hes_detail})
+        breakdown.append(
+            {
+                "factor": "Behavioural Hesitation",
+                "points": hes_pts,
+                "detail": hes_detail,
+                "evidence_uids": hes_uids,
+            }
+        )
 
     val_pts = 0
     if not purchased:
@@ -318,6 +350,7 @@ def _evaluate_event_slice(
                 "factor": "Cart Value & Exit/Support Signal",
                 "points": val_pts,
                 "detail": f"Cart value ${cart_value:.2f}" + (" with exit/support signal." if escalation_events else "."),
+                "evidence_uids": [e.event_uid for e in escalation_events[-2:]],
             }
         )
 

@@ -1,7 +1,7 @@
 """SQLAlchemy ORM models for JourneyPulse AI."""
 
 from datetime import datetime, timezone
-from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import relationship
 
 from .database import Base
@@ -64,10 +64,13 @@ class CustomerSession(Base):
 
 class JourneyEvent(Base):
     __tablename__ = "events"
+    __table_args__ = (
+        UniqueConstraint("event_uid", name="uq_events_event_uid"),
+    )
 
     id = Column(Integer, primary_key=True, index=True)
     session_id = Column(Integer, ForeignKey("sessions.id", ondelete="CASCADE"), nullable=False, index=True)
-    event_uid = Column(String(80), nullable=False)
+    event_uid = Column(String(80), nullable=False, index=True)
     timestamp = Column(DateTime, nullable=False, index=True)
     event_type = Column(String(64), nullable=False, index=True)
     page = Column(String(120), default="/")
@@ -129,8 +132,61 @@ class RecoveryAction(Base):
     estimated_incentive_cost = Column(Float, default=0.0)
     estimated_net_margin_protected = Column(Float, default=0.0)
     recommended_alternatives_json = Column(Text, default="[]")
+    delivery_channel = Column(String(32), default="email")
+    customer_consent_verified = Column(Boolean, default=False)
     status = Column(String(32), default="draft", index=True)
     edited_by_user = Column(Boolean, default=False)
     updated_at = Column(DateTime, default=utcnow)
 
     session = relationship("CustomerSession", back_populates="recovery_action")
+
+
+class IngestionBatch(Base):
+    __tablename__ = "ingestion_batches"
+
+    id = Column(Integer, primary_key=True, index=True)
+    batch_name = Column(String(160), nullable=False, index=True)
+    source_type = Column(String(32), nullable=False)  # csv_upload | synthetic_demo | api_events
+    is_synthetic = Column(Boolean, default=False)
+    rows_received = Column(Integer, default=0)
+    rows_inserted = Column(Integer, default=0)
+    duplicates_skipped = Column(Integer, default=0)
+    rows_rejected = Column(Integer, default=0)
+    sessions_touched = Column(Integer, default=0)
+    created_at = Column(DateTime, default=utcnow, index=True)
+
+
+class AuditEvent(Base):
+    __tablename__ = "audit_events"
+
+    id = Column(Integer, primary_key=True, index=True)
+    action_type = Column(String(64), nullable=False, index=True)
+    entity_type = Column(String(64), nullable=False)
+    entity_id = Column(String(80), nullable=False, index=True)
+    actor_id = Column(String(64), nullable=False, default="local-reviewer")
+    auth_mode = Column(String(40), nullable=False, default="local_demo_no_auth")
+    previous_status = Column(String(32), nullable=True)
+    new_status = Column(String(32), nullable=True)
+    summary = Column(Text, nullable=False)
+    created_at = Column(DateTime, default=utcnow, index=True)
+
+
+class UserAccount(Base):
+    __tablename__ = "user_accounts"
+
+    id = Column(Integer, primary_key=True, index=True)
+    username = Column(String(64), unique=True, nullable=False, index=True)
+    role = Column(String(24), nullable=False, default="analyst")  # admin | analyst | viewer
+    password_hash = Column(String(256), nullable=False)
+    is_active = Column(Boolean, default=True)
+    created_at = Column(DateTime, default=utcnow)
+
+
+class SuppressionEntry(Base):
+    __tablename__ = "suppression_list"
+
+    id = Column(Integer, primary_key=True, index=True)
+    identifier = Column(String(160), unique=True, nullable=False, index=True)  # email, phone, or customer_id
+    channel = Column(String(32), default="all")  # all | email | sms
+    reason = Column(String(240), default="customer_opt_out")
+    created_at = Column(DateTime, default=utcnow)

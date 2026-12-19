@@ -1,19 +1,57 @@
 """CSV validation, sessionization, feature extraction, and SQLite ingestion."""
 
-from datetime import datetime
+from datetime import datetime, timezone
 import io
 import json
 import logging
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 from sqlalchemy.orm import Session
 
-from .models import CustomerFeedback, CustomerSession, JourneyEvent
+from .models import CustomerFeedback, CustomerSession, IngestionBatch, JourneyEvent
+from .security import MAX_EVENT_BATCH_SIZE, sanitize_metadata
 
 logger = logging.getLogger("journeypulse.ingestion")
 
 REQUIRED_COLUMNS = {"customer_id", "timestamp", "event_type"}
+OPTIONAL_COLUMNS = [
+    "session_id",
+    "event_uid",
+    "customer_name",
+    "customer_email",
+    "channel",
+    "device",
+    "page",
+    "product_name",
+    "cart_value",
+    "error_code",
+    "feedback_text",
+    "is_synthetic",
+    "metadata",
+]
+ALLOWED_EVENT_TYPES = sorted(
+    {
+        "page_view",
+        "search",
+        "product_view",
+        "product_compare",
+        "recommendation_click",
+        "faq_delivery_check",
+        "add_to_cart",
+        "remove_from_cart",
+        "cart_view",
+        "checkout_start",
+        "shipping_info",
+        "payment_attempt",
+        "payment_failed",
+        "purchase_complete",
+        "support_chat",
+        "exit_intent",
+        "custom_event",
+    }
+)
+ALLOWED_EVENT_TYPE_SET = set(ALLOWED_EVENT_TYPES)
 SESSION_GAP_SECONDS = 1800  # 30 minutes inactivity split if session_id is missing
 
 
@@ -148,6 +186,7 @@ def ingest_dataframe(
     batch_name: str,
     replace_existing: bool = False,
     force_synthetic: Optional[bool] = None,
+    source_type: str = "csv_upload",
 ) -> Dict:
     """Sessionize events, compute session features, and persist into SQLite."""
     if replace_existing:
@@ -156,10 +195,29 @@ def ingest_dataframe(
             db.delete(existing)
         db.flush()
 
+    existing_uids = {row[0] for row in db.query(JourneyEvent.event_uid).all()}
     sessions_touched = 0
     feedback_created = 0
     rows_ingested = len(df)
+    rows_inserted = 0
+    duplicates_skipped = 0
     batch_is_synthetic = False
+
+    # Collect incoming session keys in chunks to stay well below SQLite's bind parameter limit
+    incoming_keys = [str(k) for k in df["session_id"].unique().tolist()]
+    if not replace_existing and incoming_keys:
+        for i in range(0, len(incoming_keys), 500):
+            chunk = incoming_keys[i : i + 500]
+            replaced_sessions = (
+                db.query(CustomerSession)
+                .filter(CustomerSession.session_key.in_(chunk))
+                .all()
+            )
+            for rs in replaced_sessions:
+                for ev in rs.events:
+                    existing_uids.discard(ev.event_uid)
+                db.delete(rs)
+        db.flush()
 
     for session_key, group in df.groupby("session_id", sort=False):
         group = group.sort_values("parsed_timestamp")
@@ -205,15 +263,6 @@ def ingest_dataframe(
         else:
             purchase_status = "browsing_only"
 
-        existing_session = (
-            db.query(CustomerSession)
-            .filter(CustomerSession.session_key == str(session_key))
-            .first()
-        )
-        if existing_session:
-            db.delete(existing_session)
-            db.flush()
-
         session_obj = CustomerSession(
             session_key=str(session_key),
             customer_id=customer_id,
@@ -239,10 +288,17 @@ def ingest_dataframe(
         db.flush()
 
         seen_feedback = set()
+        session_dupes = 0
         for idx, (_, row) in enumerate(group.iterrows(), start=1):
             ev_uid = _safe_str(row.get("event_uid")) if "event_uid" in group.columns else None
             if not ev_uid:
                 ev_uid = f"{session_key}-E{idx:02d}"
+            if ev_uid in existing_uids:
+                duplicates_skipped += 1
+                session_dupes += 1
+                continue
+            existing_uids.add(ev_uid)
+            raw_meta = _parse_metadata(row.get("metadata")) if "metadata" in group.columns else {}
             ev_obj = JourneyEvent(
                 session_id=session_obj.id,
                 event_uid=ev_uid,
@@ -252,9 +308,10 @@ def ingest_dataframe(
                 product_name=_safe_str(row.get("product_name")) if "product_name" in group.columns else None,
                 cart_value=round(_safe_float(row.get("cart_value"), 0.0), 2),
                 error_code=_safe_str(row.get("error_code")) if "error_code" in group.columns else None,
-                metadata_json=json.dumps(_parse_metadata(row.get("metadata"))) if "metadata" in group.columns else "{}",
+                metadata_json=json.dumps(sanitize_metadata(raw_meta)),
             )
             db.add(ev_obj)
+            rows_inserted += 1
 
             if "feedback_text" in group.columns:
                 fb_text = _safe_str(row.get("feedback_text"))
@@ -271,13 +328,41 @@ def ingest_dataframe(
                     db.add(fb_obj)
                     feedback_created += 1
 
+        db.flush()
+        if session_dupes > 0:
+            actual_events = (
+                db.query(JourneyEvent)
+                .filter(JourneyEvent.session_id == session_obj.id)
+                .order_by(JourneyEvent.timestamp.asc(), JourneyEvent.id.asc())
+                .all()
+            )
+            if not actual_events:
+                db.delete(session_obj)
+                db.flush()
+                continue
+            _recompute_session_summary(session_obj, actual_events)
+
         sessions_touched += 1
 
+    db.add(
+        IngestionBatch(
+            batch_name=batch_name,
+            source_type=source_type,
+            is_synthetic=batch_is_synthetic,
+            rows_received=rows_ingested,
+            rows_inserted=rows_inserted,
+            duplicates_skipped=duplicates_skipped,
+            rows_rejected=0,
+            sessions_touched=sessions_touched,
+        )
+    )
     db.commit()
     logger.info(
-        "Ingested batch=%s rows=%d sessions=%d feedback=%d replace=%s",
+        "Ingested batch=%s rows=%d inserted=%d dupes=%d sessions=%d feedback=%d replace=%s",
         batch_name,
         rows_ingested,
+        rows_inserted,
+        duplicates_skipped,
         sessions_touched,
         feedback_created,
         replace_existing,
@@ -289,4 +374,214 @@ def ingest_dataframe(
         "sessions_created_or_updated": sessions_touched,
         "feedback_records_created": feedback_created,
         "replaced_existing": replace_existing,
+    }
+
+
+def _parse_tz_aware_utc(raw_ts: str) -> datetime:
+    """Parse an ISO-8601 timestamp requiring timezone awareness, normalized to naive UTC."""
+    cleaned = str(raw_ts).strip()
+    if cleaned.endswith("Z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(cleaned)
+    except ValueError as exc:
+        raise ValueError(
+            "Invalid timestamp format. Expected ISO-8601 with timezone (e.g. 2026-12-19T10:00:00Z)."
+        ) from exc
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        raise ValueError(
+            "Timestamp must be timezone-aware (include 'Z' or UTC offset like '+00:00')."
+        )
+    return dt.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def _recompute_session_summary(session_obj: CustomerSession, events: List[JourneyEvent]) -> None:
+    """Recompute aggregate session metrics from persisted chronological events."""
+    if not events:
+        return
+    events_sorted = sorted(events, key=lambda e: (e.timestamp, e.id or 0))
+    timestamps = [e.timestamp for e in events_sorted]
+    event_types = [e.event_type for e in events_sorted]
+
+    session_obj.started_at = timestamps[0]
+    session_obj.ended_at = timestamps[-1]
+    session_obj.duration_seconds = round(max(0.0, (timestamps[-1] - timestamps[0]).total_seconds()), 2)
+    gaps = [(timestamps[i] - timestamps[i - 1]).total_seconds() for i in range(1, len(timestamps))]
+    session_obj.max_time_gap_seconds = round(max(gaps), 2) if gaps else 0.0
+    session_obj.event_count = len(event_types)
+    session_obj.checkout_attempts = sum(1 for et in event_types if et in {"checkout_start", "payment_attempt"})
+    session_obj.payment_failures = sum(1 for et in event_types if et == "payment_failed")
+    session_obj.purchased = any(et == "purchase_complete" for et in event_types)
+    session_obj.cart_value = round(max((float(e.cart_value or 0.0) for e in events_sorted), default=0.0), 2)
+    if session_obj.purchased:
+        session_obj.purchase_status = "completed"
+    elif session_obj.cart_value > 0 or session_obj.checkout_attempts > 0 or "add_to_cart" in event_types:
+        session_obj.purchase_status = "abandoned"
+    else:
+        session_obj.purchase_status = "browsing_only"
+    session_obj.event_sequence = json.dumps(event_types)
+
+
+def ingest_api_events(
+    db: Session,
+    items: List[Dict[str, Any]],
+    batch_name: str = "api_events",
+) -> Dict:
+    """Idempotently ingest a validated batch of journey events via POST /api/events."""
+    if len(items) > MAX_EVENT_BATCH_SIZE:
+        raise CSVValidationError(
+            f"Batch size {len(items)} exceeds maximum allowed limit of {MAX_EVENT_BATCH_SIZE} events."
+        )
+
+    existing_uids = {row[0] for row in db.query(JourneyEvent.event_uid).all()}
+    seen_in_batch = set()
+
+    inserted = 0
+    skipped_duplicates = 0
+    rejections: List[Dict[str, Any]] = []
+    touched_sessions: Dict[str, CustomerSession] = {}
+    batch_has_synthetic = False
+
+    for idx, item in enumerate(items):
+        ev_uid = str(item.get("event_uid", "")).strip()
+        session_key = str(item.get("session_key", "")).strip()
+        customer_id = str(item.get("customer_id", "")).strip()
+        ev_type = str(item.get("event_type", "")).strip().lower()
+
+        if not ev_uid or not session_key or not customer_id:
+            rejections.append(
+                {
+                    "index": idx,
+                    "event_uid": ev_uid or None,
+                    "reason": "event_uid, session_key, and customer_id are required.",
+                }
+            )
+            continue
+
+        if ev_type not in ALLOWED_EVENT_TYPE_SET:
+            rejections.append(
+                {
+                    "index": idx,
+                    "event_uid": ev_uid,
+                    "reason": f"Unsupported event_type '{ev_type}'. Allowed: {', '.join(ALLOWED_EVENT_TYPES)}.",
+                }
+            )
+            continue
+
+        try:
+            cart_val = float(item.get("cart_value", 0.0) or 0.0)
+            if cart_val < 0:
+                raise ValueError("cart_value cannot be negative.")
+        except (TypeError, ValueError) as exc:
+            rejections.append({"index": idx, "event_uid": ev_uid, "reason": str(exc)})
+            continue
+
+        try:
+            ts_utc = _parse_tz_aware_utc(item.get("timestamp", ""))
+        except ValueError as exc:
+            rejections.append({"index": idx, "event_uid": ev_uid, "reason": str(exc)})
+            continue
+
+        # Idempotency check across DB and within the same batch
+        if ev_uid in existing_uids or ev_uid in seen_in_batch:
+            skipped_duplicates += 1
+            continue
+
+        session_obj = touched_sessions.get(session_key)
+        if session_obj is None:
+            session_obj = (
+                db.query(CustomerSession)
+                .filter(CustomerSession.session_key == session_key)
+                .first()
+            )
+        if session_obj is None:
+            session_obj = CustomerSession(
+                session_key=session_key,
+                customer_id=customer_id,
+                channel=str(item.get("channel") or "web").strip()[:40],
+                device=str(item.get("device") or "desktop").strip()[:40],
+                started_at=ts_utc,
+                ended_at=ts_utc,
+                duration_seconds=0.0,
+                event_count=0,
+                max_time_gap_seconds=0.0,
+                checkout_attempts=0,
+                payment_failures=0,
+                cart_value=0.0,
+                purchased=False,
+                purchase_status="browsing_only",
+                event_sequence="[]",
+                is_synthetic=bool(item.get("is_synthetic", False)),
+                source_batch=batch_name,
+            )
+            db.add(session_obj)
+            db.flush()
+        elif item.get("is_synthetic"):
+            session_obj.is_synthetic = True
+
+        touched_sessions[session_key] = session_obj
+        batch_has_synthetic = batch_has_synthetic or bool(item.get("is_synthetic", False))
+
+        meta = sanitize_metadata(item.get("metadata"))
+        product_category = item.get("product_category")
+        if product_category:
+            meta.setdefault("product_category", str(product_category).strip()[:80])
+
+        ev_obj = JourneyEvent(
+            session_id=session_obj.id,
+            event_uid=ev_uid,
+            timestamp=ts_utc,
+            event_type=ev_type,
+            page=(str(item.get("page") or "/").strip() or "/")[:120],
+            product_name=str(item["product_name"]).strip()[:160] if item.get("product_name") else None,
+            cart_value=round(cart_val, 2),
+            error_code=str(item["error_code"]).strip()[:64] if item.get("error_code") else None,
+            metadata_json=json.dumps(meta),
+        )
+        db.add(ev_obj)
+        seen_in_batch.add(ev_uid)
+        existing_uids.add(ev_uid)
+        inserted += 1
+
+    db.flush()
+
+    for sess in touched_sessions.values():
+        all_events = (
+            db.query(JourneyEvent)
+            .filter(JourneyEvent.session_id == sess.id)
+            .order_by(JourneyEvent.timestamp.asc(), JourneyEvent.id.asc())
+            .all()
+        )
+        _recompute_session_summary(sess, all_events)
+
+    db.add(
+        IngestionBatch(
+            batch_name=batch_name,
+            source_type="api_events",
+            is_synthetic=batch_has_synthetic,
+            rows_received=len(items),
+            rows_inserted=inserted,
+            duplicates_skipped=skipped_duplicates,
+            rows_rejected=len(rejections),
+            sessions_touched=len(touched_sessions),
+        )
+    )
+    db.commit()
+    logger.info(
+        "API events ingested batch=%s received=%d inserted=%d dupes=%d rejected=%d sessions=%d",
+        batch_name,
+        len(items),
+        inserted,
+        skipped_duplicates,
+        len(rejections),
+        len(touched_sessions),
+    )
+    return {
+        "batch_name": batch_name,
+        "received": len(items),
+        "inserted": inserted,
+        "skipped_duplicates": skipped_duplicates,
+        "rejected": len(rejections),
+        "sessions_touched": len(touched_sessions),
+        "rejections": rejections,
     }
