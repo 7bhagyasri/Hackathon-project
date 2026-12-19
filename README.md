@@ -1,3 +1,5 @@
+<<<<<<< HEAD
+
 # JourneyPulse AI 2.0
 
 **An Explainable Customer Experience Friction Detection & Recovery Decision-Support Platform**
@@ -121,8 +123,39 @@ npm.cmd run build
 
 ---
 
-## 4. Feature Status: Implemented vs. Proposed
+## 6. Hackathon Demo Script (3–4 Minutes)
 
-- **Existing implemented (v1.x, preserved)**: CSV upload & sessionization, synthetic 150-session demo, TF-IDF + LogReg NLP demo classifier (with pure-NumPy fallback), 4-dimension non-double-counting friction scorer, prefix playback, margin-aware recovery drafts, SQLite persistence, executive dashboard & report.
-- **Newly implemented (v2.0)**: Responsive 8-screen deep-navy sidebar workspace, idempotent `POST /api/events` ingestion with timezone normalization & unique constraint migration, `GET /api/events/recent` polling feed + `LiveActivityMonitor.jsx`, deterministic `simulator_engine.py` + `POST /api/simulator/compare` + `RecoverySimulator.jsx`, `DataSources.jsx` + `GET /api/data/sample-csv`, `Settings.jsx` + `GET /api/system/status`, `audit_events` + `GET /api/audit`, `ingestion_batches`, env-driven CORS, upload size limits, metadata sensitive-key stripping, email masking, and `test_v2_features.py`.
-- **Proposed / Future**: True browser JS event SDK + authenticated WebSocket/SSE stream, production-labelled multi-language NLP evaluation, Alembic migrations + PostgreSQL deployment, multi-tenant RBAC login flow, consent/suppression-checked ESP/CRM dispatch integration, and randomized A/B holdout tracking.
+1. **Hook (20s)**: "E-commerce teams know *how many* carts abandon, not *why*—or what to say to recover them. JourneyPulse AI turns raw event logs into explainable friction root causes and ready-to-send recovery actions."
+2. **Load & Analyze (40s)**: Click **Load Synthetic Demo** (point out the clear *Synthetic Demo* badge). Mention it ingests 150 realistic sessions into SQLite and runs the full hybrid pipeline.
+3. **Executive Dashboard (40s)**: Show Total Sessions, Abandoned Sessions, High-Risk Sessions, Estimated Cart Value at Risk (explicitly labelled an estimate), Friction Distribution chart, and Conversion Funnel drop-off.
+4. **Journey Explorer (30s)**: Click a high-risk payment failure session to show the chronological timeline (`add_to_cart` → `checkout_start` → `payment_failed` with `CARD_DECLINED_3DS`).
+5. **Friction Intelligence (40s)**: Open Friction Intelligence to show the 0–100 Friction Risk Indicator, non-double-counting score breakdown, exact `event_uid` evidence, and TF-IDF + LogisticRegression feedback tag with model disclosure.
+6. **Recovery Center & Persistence (40s)**: Jump to Recovery Action, edit the personalized outreach draft, click **Approve Recovery Action**, and explain it persists in SQLite across restarts—no external LLM API required.
+
+---
+
+## 7. Presentation Outline (7 Slides)
+
+1. **Problem**: High cart abandonment & silent checkout friction without root-cause visibility.
+2. **Solution**: JourneyPulse AI — end-to-end ingestion, explainable friction intelligence, and actionable recovery.
+3. **Live Demo**: Dashboard → Timeline → Evidence → Editable Recovery Draft.
+4. **Hybrid AI/ML Architecture**: Behaviour rules + non-double-counting 0–100 risk indicator + TF-IDF/LogReg NLP.
+5. **Responsible & Transparent AI**: Synthetic data labelling, heuristic disclosures, ambiguity fallback, zero fabricated probabilities.
+6. **Business Impact**: Prioritized outreach queue focused on highest estimated cart value at risk.
+7. **Roadmap**: Real-time webhook ingestion, CRM/ESP integration, and historical weight calibration.
+
+---
+
+## 8. Likely Judge Questions & Accurate Answers
+
+- **Q: Is your risk score a calibrated probability of abandonment?**
+  - *A*: No, and we explicitly label it a **0–100 Friction Risk Indicator**. It is a transparent weighted heuristic across 4 non-overlapping dimensions (outcome, payment gate, hesitation, cart value/escalation) designed for operational prioritization and full explainability.
+- **Q: How do you prevent inflated scores when a user clicks retry five times?**
+  - *A*: Our scoring engine uses mutually exclusive tier caps per dimension. Multiple payment failures map once to the `repeated_payment_failures_2plus` tier (+35 pts max) rather than multiplying points per retry.
+- **Q: Does this break if no LLM API key is configured?**
+  - *A*: No. Recovery drafts are generated deterministically from real session attributes (customer name, product, cart value, error code) and remain fully editable in the UI.
+- **Q: How do you handle noisy or unclear customer feedback?**
+  - *A*: Our TF-IDF + Logistic Regression classifier checks both minimum token length and probability margin (`>= 0.42` confidence and `>= 0.08` margin over runner-up), safely labelling uncertain inputs as `ambiguous_or_unknown`.
+- **Q: How can we be sure insights come from real backend processing and persist?**
+  - *A*: Every chart, timeline, finding, and recovery edit is served from SQLite via FastAPI endpoints (`GET /api/dashboard`, `POST /api/recovery/{id}`, etc.) and verified by automated pytest tests including simulated database engine restarts.
+>>>>>>> origin/main
